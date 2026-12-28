@@ -1,9 +1,6 @@
-![DO Fleet Live Demo](demo.gif)
+# DO Fleet v1.1: Hybrid AI Agent + Multi-Brand Robot Orchestration
 
-
-# DO Fleet v1.0
-
-Coordinate robots from different brands on one warehouse map.
+One coordination protocol for digital AI agents (OpenAI, Claude, LangChain, MCP-based) and robots (Tesla, Unitree, Kuka, ROS 2, VDA5050). Agents create delivery tasks; the broker assigns them to robots and the traffic controller routes those robots. Vendor robots and demo agents are simulated.
 
 ## Quickstart (Python 3.9+)
 
@@ -14,8 +11,29 @@ Coordinate robots from different brands on one warehouse map.
 
     VDA5050 (POST) ─┐
     ROS 2 topics  ──┼─> adapters ─> server ─> WebSocket ─> dashboard
-    Sim vendors   ──┘                 │
+    Sim vendors   ──┤                 │
+    AI agents     ──┘ (POST /api/agent/dispatch)
                        pathfinder (traffic + broker)    auth_db (SQLite, licences)
+
+## Agent API
+
+    curl -X POST http://localhost:8000/api/agent/dispatch \
+      -H "Content-Type: application/json" \
+      -d '{"agent_id":"openai-agent-1","framework":"MCP","task_name":"URGENT-MED-01","priority":1}'
+
+| Field | Notes |
+|---|---|
+| agent_id, framework | required; framework is OpenAI, Anthropic, Claude, LangChain or MCP |
+| task_name | required for dispatch; unique among open tasks; `DEL-` is reserved |
+| intent | `dispatch` (default) or `rate_limit` (hands open tasks to another active agent) |
+| priority | 1 (highest) to 5, default 3; orders the task queue, not traffic right of way |
+| pickup_zone, drop_zone | accepted but not yet used for routing: the nearest free bay is chosen |
+
+Tool-call shapes with `arguments`, `input`, `tool_input` or `params.arguments` are also accepted, with `agent_id` and `framework` at the top level or inside them. This is an HTTP endpoint, not an MCP server.
+
+Responses: 200 queued, 401 bad token, 409 duplicate, 415 wrong content type, 422 invalid, 429 limit reached. Set `DO_AGENT_TOKEN` to require `Authorization: Bearer <token>`.
+
+A 200 means queued, not delivered. Watch the dashboard log or `GET /api/state`. Tasks are held in memory and lost on restart. Dispatch goes to the simulated fleet (run with `--demo-fleet`); VDA5050 and ROS 2 robots are not sent tasks yet.
 
 ## Licences
 

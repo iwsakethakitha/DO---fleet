@@ -1,5 +1,5 @@
 """Translate vendor messages into the DO Fleet schema."""
-import math, threading
+import json, math, re, threading
 from dataclasses import dataclass, asdict
 
 @dataclass
@@ -76,3 +76,46 @@ class SimVendorAdapter:
         else:
             x, y, h, b = map(float, raw.split(";"))
         return Telemetry(rid, brand, x, y, h, b, driving, order)
+
+@dataclass
+class AgentOrder:
+    agent_id: str; framework: str; intent: str; task_name: str
+    pickup_zone: str = "ANY"; drop_zone: str = "ANY"; priority: int = 3
+
+class AIAgentAdapter:
+    """Turns a flat JSON intent, or an OpenAI / Anthropic / LangChain / MCP
+    style tool call wrapped with agent_id and framework, into an AgentOrder."""
+    FRAMEWORKS = {n.lower(): n for n in ("OpenAI", "Anthropic", "Claude", "LangChain", "MCP")}
+    INTENTS = ("dispatch", "rate_limit")
+    _NAME = re.compile(r"[A-Za-z0-9_.:-]{1,48}")
+
+    def parse(self, m: dict) -> AgentOrder:
+        args = m
+        if "params" in m: args = m["params"]["arguments"]      # MCP tools/call
+        elif "input" in m: args = m["input"]                   # Anthropic tool_use
+        elif "tool_input" in m: args = m["tool_input"]         # LangChain
+        elif "arguments" in m: args = m["arguments"]           # OpenAI
+        if isinstance(args, str): args = json.loads(args)
+        d = {**m, **args}
+        o = AgentOrder(str(d["agent_id"]), self.FRAMEWORKS[str(d["framework"]).lower()],
+                       str(d.get("intent", "dispatch")).lower(), str(d.get("task_name", "")),
+                       str(d.get("pickup_zone", "ANY")), str(d.get("drop_zone", "ANY")),
+                       int(d.get("priority", 3)))
+        names = [o.agent_id, o.pickup_zone, o.drop_zone]
+        if o.intent == "dispatch": names.append(o.task_name)
+        if o.intent not in self.INTENTS or not 1 <= o.priority <= 5 \
+                or not all(self._NAME.fullmatch(n) for n in names):
+            raise ValueError("bad intent, priority (1-5) or name")
+        return o
+
+class SimAIAgent:
+    """Scripted stand-in for an LLM agent. It calls no model and no network."""
+    def __init__(self, agent_id, framework, limit):
+        self.agent_id, self.framework, self.limit, self.used = agent_id, framework, limit, 0
+
+    def message(self, task_name, priority):
+        args = {"task_name": task_name, "priority": priority}
+        head = {"agent_id": self.agent_id, "framework": self.framework}
+        if self.framework == "OpenAI":
+            return {**head, "name": "dispatch", "arguments": json.dumps(args)}
+        return {**head, "type": "tool_use", "name": "dispatch", "input": args}
