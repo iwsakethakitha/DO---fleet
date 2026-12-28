@@ -1,3 +1,6 @@
+![DO Fleet Live Demo](demo.gif)
+
+
 # DO Fleet v1.1: Hybrid AI Agent + Multi-Brand Robot Orchestration
 
 One coordination protocol for digital AI agents (OpenAI, Claude, LangChain, MCP-based) and robots (Tesla, Unitree, Kuka, ROS 2, VDA5050). Agents create delivery tasks; the broker assigns them to robots and the traffic controller routes those robots. Vendor robots and demo agents are simulated.
