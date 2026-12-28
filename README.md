@@ -1,3 +1,6 @@
+![DO Fleet Live Demo](demo.gif)
+
+
 # DO Fleet v1.0
 
 Coordinate robots from different brands on one warehouse map.
