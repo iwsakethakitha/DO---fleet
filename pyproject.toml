@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "do-fleet"
+version = "1.0.0"
+description = "Multi-brand robot fleet coordination and traffic control"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = ["fastapi>=0.100", "uvicorn>=0.23", "websockets>=11", "numpy>=1.24"]
+
+[project.scripts]
+do-fleet = "server:main"
+
+[tool.setuptools]
+py-modules = ["adapters", "pathfinder", "auth_db", "server"]
