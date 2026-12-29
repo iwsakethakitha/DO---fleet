@@ -1,3 +1,6 @@
+![DO Fleet Live Demo](demo.gif)
+
+
 DO Fleet: Global Execution Index & Multi-Brand Fleet Protocol (v2.0)
 A production-ready search engine for live capabilities and a unified traffic control engine for real robotics fleets. It sits alongside AI agent dispatch, multi-brand robot traffic control, and webhook-connected execution providers.
 
