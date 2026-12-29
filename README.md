@@ -1,4 +1,5 @@
-[DO Fleet Live Demo](demo.gif)
+![DO Fleet Live Demo](demo.gif)
+
 
 # DO Fleet: Global Execution Index & Multi-Brand Fleet Protocol (v1.2)
 
