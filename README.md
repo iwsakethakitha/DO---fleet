@@ -10,6 +10,8 @@ Instant lease and lock: the winner goes `ACTIVE -> HANDOFF -> STANDBY_LOCKED`, s
 Real-world mapping: automatic coordinate scaling between meters/GPS and the planning grid.
 
 Quickstart (Python 3.9+)
+pip install do-fleet-os
+do-fleet --demo-fleet 10 --meters-per-cell 1.0 --origin-lat 0.0 --origin-lon 0.0
 pip install fastapi uvicorn numpy websockets httpx
 python server.py --demo-fleet 10 --meters-per-cell 1.0 --origin-lat 0.0 --origin-lon 0.0      # http://localhost:8000
 
