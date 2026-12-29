@@ -1,3 +1,5 @@
+[DO Fleet Live Demo](demo.gif)
+
 # DO Fleet: Global Execution Index & Multi-Brand Fleet Protocol (v1.2)
 
 A search engine for live capabilities: a "Google" for who can do a job right now. It sits alongside AI agent dispatch and multi-brand robot traffic control.
