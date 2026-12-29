@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "do-fleet"
-version = "1.0.0"
-description = "Multi-brand robot fleet coordination and traffic control"
+version = "2.0.0"
+description = "Global Execution Index & Multi-Brand Robot Fleet Coordination Protocol"
 readme = "README.md"
 requires-python = ">=3.9"
-dependencies = ["fastapi>=0.100", "uvicorn>=0.23", "websockets>=11", "numpy>=1.24"]
+dependencies = ["fastapi>=0.100", "uvicorn>=0.23", "websockets>=11", "numpy>=1.24", "httpx>=0.24"]
 
 [project.scripts]
 do-fleet = "server:main"
