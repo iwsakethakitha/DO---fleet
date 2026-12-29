@@ -1,5 +1,5 @@
 """Translate vendor messages into the DO Fleet schema."""
-import json, math, re, threading
+import hmac, json, math, re, secrets, threading, time
 from dataclasses import dataclass, asdict
 
 @dataclass
@@ -119,3 +119,113 @@ class SimAIAgent:
         if self.framework == "OpenAI":
             return {**head, "name": "dispatch", "arguments": json.dumps(args)}
         return {**head, "type": "tool_use", "name": "dispatch", "input": args}
+
+STALE_S, DROP_S, LEASE_S, DEMO_JOB_S, MAX_PROVIDERS = 60, 600, 120, 8, 200
+
+@dataclass
+class Provider:
+    """Latest heartbeat from one provider. trust_score is set by the operator."""
+    provider_id: str; company_name: str; capability: str; location_xy: tuple
+    free_capacity: int; price_per_task: float; trust_score: float = 0.5
+    lease_state: str = "ACTIVE"; simulated: bool = False; seen: float = 0.0
+    token: str = ""; lease: dict = None
+
+    def public(self):
+        return {k: v for k, v in asdict(self).items() if k not in ("token", "lease", "seen")}
+
+def _point(p):
+    x, y = (float(v) for v in p)
+    if not (math.isfinite(x) and math.isfinite(y)): raise ValueError("bad coordinates")
+    return x, y
+
+def _price(v):
+    v = float(v)
+    if not (math.isfinite(v) and v >= 0): raise ValueError("price must be 0 or more")
+    return v
+
+class ExecutionIndex:
+    """In-memory, thread-safe registry. One exclusive lease per provider."""
+    _NAME = re.compile(r"[A-Za-z0-9_.:-]{1,48}")
+
+    def __init__(self, clock=time.monotonic):
+        self.providers, self.lock, self.clock = {}, threading.RLock(), clock
+
+    def heartbeat(self, m, token=""):
+        """Register or update. Returns (provider, is_new)."""
+        pid, cap, company = str(m["provider_id"]), str(m["capability"]), str(m["company_name"])
+        if not (self._NAME.fullmatch(pid) and self._NAME.fullmatch(cap)
+                and 0 < len(company) <= 64 and company.isprintable()):
+            raise ValueError("bad provider_id, capability or company_name")
+        where, price = _point(m["location_xy"]), _price(m["price_per_task"])
+        capacity = int(m["free_capacity"])
+        if not 0 <= capacity <= 10000: raise ValueError("free_capacity must be 0-10000")
+        with self.lock:
+            p = self.providers.get(pid)
+            if p and not hmac.compare_digest(p.token.encode(), token.encode()):
+                raise PermissionError("wrong provider token")
+            if p is None:
+                if len(self.providers) >= MAX_PROVIDERS: raise OverflowError("index is full")
+                p = self.providers[pid] = Provider(pid, company, cap, where, capacity, price,
+                                                   token=secrets.token_urlsafe(24))
+                new = True
+            else:
+                p.company_name, p.capability, p.location_xy = company, cap, where
+                p.free_capacity, p.price_per_task, new = capacity, price, False
+            p.seen = self.clock()
+            return p, new
+
+    def seed_demo(self):
+        for pid, company, cap, xy, n, price, trust in (
+                ("ColomboPort-Cranes", "ColomboPort (demo)", "heavy_lift", (8, 12), 3, 2.50, .92),
+                ("SwiftDrone-LK", "SwiftDrone (demo)", "aerial_delivery", (30, 4), 5, 1.80, .85),
+                ("NVIDIA-EdgeNode-04", "Edge compute (demo)", "gpu_inference", (20, 13), 8, .40, .95),
+                ("ColdChain-Rovers", "ColdChain (demo)", "cold_transport", (34, 20), 4, 3.20, .88)):
+            self.providers[pid] = Provider(pid, company, cap, xy, n, price, trust,
+                                           simulated=True, token=secrets.token_urlsafe(24))
+
+    def search_and_lock(self, capability, origin_xy, max_price, simulated_only=False, job=None):
+        """Rank by distance, price and trust, then lock the winner. None if no match."""
+        origin, max_price = _point(origin_xy), _price(max_price)
+        with self.lock:
+            now = self.clock()
+            found = [p for p in self.providers.values()
+                     if p.capability == capability and p.lease_state == "ACTIVE"
+                     and p.free_capacity > 0 and p.price_per_task <= max_price
+                     and (p.simulated or (not simulated_only and now - p.seen <= STALE_S))]
+            if not found: return None
+            far = max(math.dist(origin, p.location_xy) for p in found) or 1
+            dear = max(p.price_per_task for p in found) or 1
+            best = min(found, key=lambda p: (.4 * math.dist(origin, p.location_xy) / far
+                       + .3 * p.price_per_task / dear + .3 * (1 - p.trust_score), p.provider_id))
+            best.lease_state = "HANDOFF"
+            best.lease = {"lease_id": secrets.token_urlsafe(16), "provider_id": best.provider_id,
+                          "capability": capability, "origin": origin, "price": best.price_per_task,
+                          "expires": now + (DEMO_JOB_S if best.simulated else LEASE_S), "job": job}
+            best.lease_state = "STANDBY_LOCKED"
+            return dict(best.lease), best
+
+    def complete(self, lease_id):
+        with self.lock:
+            for p in self.providers.values():
+                if p.lease and hmac.compare_digest(p.lease["lease_id"].encode(), lease_id.encode()):
+                    lease, p.lease, p.lease_state = p.lease, None, "ACTIVE"
+                    return lease
+        return None
+
+    def sweep(self):
+        """Release finished demo jobs and expired leases; drop long-silent providers."""
+        ended = []
+        with self.lock:
+            now = self.clock()
+            for pid, p in list(self.providers.items()):
+                if p.lease and now >= p.lease["expires"]:
+                    ended.append((self.complete(p.lease["lease_id"]), p))
+                elif not p.lease and not p.simulated and now - p.seen > DROP_S:
+                    del self.providers[pid]
+        return ended
+
+    def snapshot(self):
+        with self.lock:
+            now = self.clock()
+            return [{**p.public(), "online": p.simulated or now - p.seen <= STALE_S}
+                    for p in self.providers.values()]

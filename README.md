@@ -1,9 +1,10 @@
-![DO Fleet Live Demo](demo.gif)
+# DO Fleet: Global Execution Index & Multi-Brand Fleet Protocol (v1.2)
 
+A search engine for live capabilities: a "Google" for who can do a job right now. It sits alongside AI agent dispatch and multi-brand robot traffic control.
 
-# DO Fleet v1.1: Hybrid AI Agent + Multi-Brand Robot Orchestration
-
-One coordination protocol for digital AI agents (OpenAI, Claude, LangChain, MCP-based) and robots (Tesla, Unitree, Kuka, ROS 2, VDA5050). Agents create delivery tasks; the broker assigns them to robots and the traffic controller routes those robots. Vendor robots and demo agents are simulated.
+1. **Index:** providers send heartbeats with capability, free capacity and price.
+2. **Search and route:** one call ranks matches by distance, price and trust.
+3. **Instant lease and lock:** the winner goes `ACTIVE -> HANDOFF -> STANDBY_LOCKED`, so nobody else can book it until it completes or the lease expires.
 
 ## Quickstart (Python 3.9+)
 
@@ -16,6 +17,7 @@ One coordination protocol for digital AI agents (OpenAI, Claude, LangChain, MCP-
     ROS 2 topics  ──┼─> adapters ─> server ─> WebSocket ─> dashboard
     Sim vendors   ──┤                 │
     AI agents     ──┘ (POST /api/agent/dispatch)
+    Providers ──> /api/index/* ──> ExecutionIndex (in adapters)
                        pathfinder (traffic + broker)    auth_db (SQLite, licences)
 
 ## Agent API
@@ -37,6 +39,30 @@ Tool-call shapes with `arguments`, `input`, `tool_input` or `params.arguments` a
 Responses: 200 queued, 401 bad token, 409 duplicate, 415 wrong content type, 422 invalid, 429 limit reached. Set `DO_AGENT_TOKEN` to require `Authorization: Bearer <token>`.
 
 A 200 means queued, not delivered. Watch the dashboard log or `GET /api/state`. Tasks are held in memory and lost on restart. Dispatch goes to the simulated fleet (run with `--demo-fleet`); VDA5050 and ROS 2 robots are not sent tasks yet.
+
+## Execution Index API
+
+Send `Content-Type: application/json` on every call.
+
+**`POST /api/index/heartbeat`** (every 30 s or so; offline after 60 s silent, removed after 10 min)
+
+    {"provider_id":"acme-crane-1","company_name":"Acme Lifts","capability":"heavy_lift",
+     "location_xy":[12,4],"free_capacity":2,"price_per_task":2.1}
+
+The first reply contains `provider_token`. Save it and send it as `X-Provider-Token` on later heartbeats. While you are locked, the reply includes `lease` with its `lease_id`: this is how a provider learns it has work.
+
+**`POST /api/index/execute`**
+
+    curl -X POST http://localhost:8000/api/index/execute -H "Content-Type: application/json" \
+      -d '{"capability":"heavy_lift","origin":[10,12],"max_price":5.0}'
+
+Returns `lease_id`, the provider, price and `expires_in_s`. 404 means no free match; retry later.
+
+**`POST /api/index/complete`** with `{"lease_id":"..."}` releases the lock. Unfinished leases expire after 120 s. Simulated providers complete by themselves after 8 s.
+
+**Ranking:** lowest of 0.4 x distance + 0.3 x price + 0.3 x (1 - trust), with distance and price scaled to the largest among matches. New providers get trust 0.5 and cannot set their own. There is no API to change trust yet.
+
+**Limits:** a lease is a reservation inside this server, not a contract or payment, and nothing is dispatched to the provider beyond the heartbeat reply. One lease per provider at a time. Data is in memory and lost on restart. `location_xy` and `origin` use warehouse map cells, not GPS. Demo providers are fictional and imply no affiliation with any company. Set `DO_INDEX_TOKEN` to require `Authorization: Bearer <token>` on these three endpoints; without it, anyone who can reach the server can register or lease.
 
 ## Licences
 
