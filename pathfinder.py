@@ -1,13 +1,10 @@
 """Token-passing traffic control over a space-time reservation table.
-
-Every committed path ends in an endpoint (bay, dock) that nobody drives through,
-and is checked against all other committed paths. So simulated robots cannot
-share a cell or swap cells."""
+Unified planning for both real & simulated robots."""
 import heapq, json, math, random
 from collections import deque
 from pathlib import Path
 import numpy as np
-from adapters import SimVendorAdapter
+from adapters import SimVendorAdapter, CoordinateMapper
 
 def default_map(w=40, h=26):
     rows = []
@@ -31,13 +28,11 @@ class Grid:
         self.h, self.w = self.cells.shape
         self.ends = {(x, y): str(c) for (y, x), c in np.ndenumerate(self.cells) if c in "LDCP"}
         self._dist = {}
-
     def neighbours(self, c):
         for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
             x, y = c[0] + dx, c[1] + dy
             if 0 <= x < self.w and 0 <= y < self.h and self.cells[y, x] != "#":
                 yield x, y
-
     def dist(self, goal):
         if goal not in self._dist:
             d, q = {goal: 0}, deque([goal])
@@ -53,7 +48,6 @@ class Grid:
 class SpaceTimeAStar:
     def __init__(self, grid):
         self.g, self.v, self.e, self.park, self.owned = grid, {}, {}, {}, {}
-
     def reserve(self, rid, path, t0):
         keys = []
         for i, c in enumerate(path):
@@ -63,20 +57,16 @@ class SpaceTimeAStar:
                 self.e[k] = rid; keys.append((self.e, k))
         self.park[path[-1]] = (rid, t0 + len(path) - 1); keys.append((self.park, path[-1]))
         self.owned[rid] = (keys, path[:], t0)
-
     def release(self, rid):
         for table, key in self.owned.pop(rid, ([],))[0]:
             table.pop(key, None)
-
     def plan(self, rid, start, goal, t0, blocked=frozenset()):
-        """Commit and return a path, or return None and keep the old one."""
         if self.park.get(goal, (rid,))[0] != rid: return None
         old = self.owned.get(rid); self.release(rid)
         path = self._search(start, goal, t0, blocked)
         if path: self.reserve(rid, path, t0)
         elif old: self.reserve(rid, old[1], old[2])
         return path
-
     def _search(self, start, goal, t0, blocked):
         d = self.g.dist(goal)
         if start not in d: return None
@@ -101,16 +91,17 @@ class SpaceTimeAStar:
         return None
 
 class Robot:
-    def __init__(self, rid, brand, pos, battery):
+    def __init__(self, rid, brand, pos, battery, is_external=False):
         self.id, self.brand, self.pos, self.battery = rid, brand, pos, battery
         self.path, self.goal, self.task, self.phase = [pos], None, "", "idle"
         self.partner, self.state, self.heading = None, "IDLE", 0.0
+        self.is_external = is_external
+        self.last_command = None
 
 class TaskBroker:
     """Assigns deliveries and hands cargo from a low robot to another brand."""
     def __init__(self, fleet):
         self.f, self.n, self.queue = fleet, 0, []
-
     def step(self, r):
         f = self.f
         arrived = r.goal == r.pos
@@ -125,7 +116,7 @@ class TaskBroker:
             self.handoff(r)
         elif arrived and r.phase in ("pickup", "deliver") \
                 and f.grid.ends[r.pos] != ("L" if r.phase == "pickup" else "D"):
-            r.goal = f.free("L" if r.phase == "pickup" else "D", r)  # waited in a spare bay
+            r.goal = f.free("L" if r.phase == "pickup" else "D", r)
         elif arrived and r.phase == "pickup":
             r.phase, r.goal = "deliver", f.free("D", r)
         elif arrived and r.phase == "deliver":
@@ -144,7 +135,6 @@ class TaskBroker:
                 if not self.queue:
                     self.n += 1; self.queue.append(f"DEL-{self.n:04d}")
                 r.task, r.phase, r.goal = self.queue.pop(0), "pickup", f.free("L", r)
-
     def handoff(self, giver):
         f = self.f
         takers = [r for r in f.robots if r.brand != giver.brand and r.battery > 50
@@ -164,10 +154,11 @@ class TaskBroker:
               f"({int(giver.battery)}%) -> HANDOFF_REQUEST")
 
 class Fleet:
-    def __init__(self, count, grid=None, log=print, on_delivery=lambda *a: None, seed=1):
+    def __init__(self, count, grid=None, log=print, on_delivery=lambda *a: None, seed=1, mapper=None):
         self.grid, self.log, self.on_delivery = grid or Grid(), log, on_delivery
         self.planner, self.broker = SpaceTimeAStar(self.grid), TaskBroker(self)
         self.sim, self.t, self.deliveries, self.blocked = SimVendorAdapter(), 0, 0, frozenset()
+        self.mapper = mapper or CoordinateMapper()
         rng = random.Random(seed)
         count = max(0, min(count, len(self.grid.ends) - 16))
         self.robots = []
@@ -175,20 +166,29 @@ class Fleet:
             brand = self.sim.BRANDS[i % 3]
             r = Robot(f"{brand}-{i + 1:02d}", brand, pos, rng.uniform(25, 95))
             self.robots.append(r); self.planner.reserve(r.id, [pos], 0)
-
+    def register_external(self, rid, brand, pos, battery):
+        """Register a real VDA5050 or ROS2 robot into the fleet planner."""
+        r = Robot(rid, brand, pos, battery, is_external=True)
+        self.robots.append(r)
+        self.planner.reserve(r.id, [pos], self.t)
+        return r
+    def update_external(self, rid, pos, battery):
+        for r in self.robots:
+            if r.id == rid:
+                r.pos, r.battery = pos, battery
+                return r
+        return None
     def claimed(self, *me):
         return {c for r in self.robots if r not in me for c in (r.path[-1], r.goal) if c}
-
     def free(self, kind, r):
         taken = self.claimed(r)
         options = [c for c, k in self.grid.ends.items() if k == kind and c not in taken] \
             or [c for c in self.grid.ends if c not in taken and c != r.pos] or [r.pos]
         return min(options, key=lambda c: math.dist(c, r.pos))
-
     def step(self):
         self.t += 1
         for r in self.robots:
-            if len(r.path) > 1:
+            if len(r.path) > 1 and not r.is_external:
                 old = r.path.pop(0)
                 r.pos = r.path[0]
                 if r.pos != old:
@@ -204,8 +204,17 @@ class Fleet:
             r.state = ("YIELDING" if waiting else "HANDOFF" if r.partner else
                        "CHARGING" if r.phase == "charge" and r.goal == r.pos else
                        "IDLE" if r.goal in (None, r.pos) else "MOVING")
-
+            # Generate command for external robots
+            if r.is_external:
+                if r.state == "YIELDING":
+                    r.last_command = {"action": "HOLD", "reason": "traffic_yield"}
+                elif r.path and len(r.path) > 1:
+                    next_pos = r.path[1]
+                    world_x, world_y = self.mapper.grid_to_world(*next_pos)
+                    r.last_command = {"action": "MOVE", "waypoint": {"x": world_x, "y": world_y}, "heading": r.heading}
+                else:
+                    r.last_command = {"action": "HOLD", "reason": "goal_reached"}
     def telemetry(self):
         return [{**self.sim.translate(r.brand, r.id, self.sim.native(
             r.brand, *r.pos, r.heading, r.battery), r.state == "MOVING", r.task).dict(),
-            "state": r.state} for r in self.robots]
+            "state": r.state, "is_external": r.is_external} for r in self.robots]
