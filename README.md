@@ -2,8 +2,9 @@
 
 Author , Founder & Creator: I.W. Saketh Akitha — a 16-year-old software architect and founder from Sri Lanka.
     
-DO Fleet: Global Execution Index & Multi-Brand Fleet Protocol (v2.0)
-A production-ready search engine for live capabilities and a unified traffic control engine for real robotics fleets. It sits alongside AI agent dispatch, multi-brand robot traffic control, and webhook-connected execution providers.
+# DO Fleet: Universal Execution Index for Software AI Agents & Physical Robots (v2.0)
+
+A production-ready live capability search engine and unified orchestration protocol connecting **Digital Software AI Agents (OpenAI, Claude, LangChain, MCP)** and **Physical Multi-Brand Robots (VDA5050, ROS 2, Tesla, Unitree, Kuka)** on one shared execution layer.
 
 Index: providers send heartbeats with capability, free capacity and price.
 Search and route: one call ranks matches by distance, price and trust.
