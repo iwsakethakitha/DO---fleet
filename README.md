@@ -77,6 +77,8 @@ Map
 Edit `warehouse_map.json`: `#` shelf, `.` floor, `L` loading, `D` drop, `C` charger, `P` parking. L, D, C and P are endpoints: put them on the edges, never in a through route.
 
 Proposed pricing
+
+Founder & Creator: I.W Saketh Akitha in 16 years old young man in Sri Lanka
 | Tier|Robots|Features|Price (suggestion)|
 | ---|---|---|---|
 | FREE|3 (simulated demo up to 10)|dashboard, traffic control|$0|
