@@ -1,3 +1,6 @@
+
+
+
 # DO OS v3.0 — Universal AI & Robot Runtime
 
 The essential infrastructure layer for billions of autonomous Software AI Agents and Physical Robots. Like NVIDIA's "picks and shovels," DO OS provides the identity, memory, economy, and actuation primitives every AI needs to operate in the real world.
@@ -20,3 +23,4 @@ pip install fastapi uvicorn numpy websockets httpx
 export DO_LICENSE_SECRET=$(python -c "import secrets;print(secrets.token_hex(32))")
 python server.py --demo-fleet 10 --meters-per-cell 1.0 --origin-lat 0.0 --origin-lon 0.0
 # Open http://localhost:8000 for the 2-tab dark-mode command center
+pip install do-fleet-os
