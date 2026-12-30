@@ -1,4 +1,4 @@
-
+![DO OS Live Demo](demo.gif)
 
 
 # DO OS v3.0 — Universal AI & Robot Runtime
