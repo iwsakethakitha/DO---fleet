@@ -1,7 +1,6 @@
 ![DO Fleet Live Demo](demo.gif)
 
-Author & Founder 
-    Founder & Creator: I.W. Saketh Akitha — a 16-year-old software architect and founder from Sri Lanka.
+Author , Founder & Creator: I.W. Saketh Akitha — a 16-year-old software architect and founder from Sri Lanka.
     
 DO Fleet: Global Execution Index & Multi-Brand Fleet Protocol (v2.0)
 A production-ready search engine for live capabilities and a unified traffic control engine for real robotics fleets. It sits alongside AI agent dispatch, multi-brand robot traffic control, and webhook-connected execution providers.
