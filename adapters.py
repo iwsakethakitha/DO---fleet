@@ -1,6 +1,6 @@
 """Universal Digital-to-Physical & AI-to-AI Bridge."""
-import hmac, json, math, re, secrets, threading, time
-from dataclasses import dataclass, asdict
+import hmac, json, math, os, re, secrets, struct, threading, time
+from dataclasses import dataclass, asdict, field
 from typing import List, Tuple, Optional, Dict
 
 @dataclass
@@ -127,7 +127,91 @@ class SimVendorAdapter:
         else: x,y,h,b = map(float, raw.split(";"))
         return Telemetry(rid, brand, x, y, h, b, driving, order)
 
-STALE_S, DROP_S, LEASE_S, DEMO_JOB_S, MAX_PROVIDERS = 60, 600, 120, 8, 200
+ORBITAL_CAPABILITIES = ("orbital_relay", "leo_edge_compute")
+
+def _check_tle(line: str, number: str) -> str:
+    """Validates one TLE line: length, line number and modulo-10 checksum."""
+    if not (isinstance(line, str) and len(line) == 69 and line.isascii() and line.startswith(number + " ")
+            and line[-1].isdigit()):
+        raise ValueError(f"TLE line {number} must be 69 characters starting with '{number} '")
+    checksum = sum(int(c) if c.isdigit() else c == "-" for c in line[:-1]) % 10
+    if checksum != int(line[-1]):
+        raise ValueError(f"TLE line {number} checksum mismatch")
+    return line
+
+@dataclass
+class SpacePacket:
+    apid: int; sequence_count: int; packet_type: int  # 0 = telemetry, 1 = telecommand
+    data: dict
+
+class CCSDSAdapter:
+    """CCSDS Space Packet (CCSDS 133.0-B) framing with a DO OS JSON data field.
+
+    Unsegmented packets, no secondary header. Transfer frames, link security and
+    orbit propagation are outside this adapter.
+    """
+    IDLE_APID, MAX_DATA = 0x7FF, 65536
+
+    def __init__(self):
+        self.latest, self._tc_seq, self.lock = {}, {}, threading.Lock()
+
+    def encode(self, apid: int, sequence_count: int, data: dict, packet_type: int = 0) -> bytes:
+        if not 0 <= apid < self.IDLE_APID: raise ValueError("APID must be 0..2046")
+        if not 0 <= sequence_count <= 0x3FFF: raise ValueError("sequence_count must be 0..16383")
+        if packet_type not in (0, 1): raise ValueError("packet_type must be 0 or 1")
+        body = json.dumps(data, separators=(",", ":"), allow_nan=False).encode()
+        if not 1 <= len(body) <= self.MAX_DATA: raise ValueError("data field too large")
+        return struct.pack(">HHH", packet_type << 12 | apid, 0b11 << 14 | sequence_count, len(body) - 1) + body
+
+    def decode(self, packet: bytes) -> SpacePacket:
+        if len(packet) < 7: raise ValueError("Packet too short")
+        first, second, length = struct.unpack(">HHH", packet[:6])
+        if first >> 13: raise ValueError("Unsupported packet version")
+        if first & 0x0800: raise ValueError("Secondary headers are not supported")
+        if second >> 14 != 0b11: raise ValueError("Segmented packets are not supported")
+        if len(packet) != 6 + length + 1: raise ValueError("Packet data length mismatch")
+        apid = first & 0x7FF
+        if apid == self.IDLE_APID: raise ValueError("Idle packet")
+        try:
+            data = json.loads(packet[6:].decode())
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as e:
+            raise ValueError("Data field is not UTF-8 JSON") from e
+        if not isinstance(data, dict): raise ValueError("Data field must be a JSON object")
+        return SpacePacket(apid, second & 0x3FFF, first >> 12 & 1, data)
+
+    def ingest(self, apid: int, sequence_count: int, data: dict) -> dict:
+        """Validates orbital telemetry and keeps the latest record per APID."""
+        if not 0 <= apid < self.IDLE_APID: raise ValueError("APID must be 0..2046")
+        if not 0 <= sequence_count <= 0x3FFF: raise ValueError("sequence_count must be 0..16383")
+        try:
+            altitude, inclination = float(data["orbit_altitude_km"]), float(data["inclination_deg"])
+        except (KeyError, TypeError, OverflowError) as e:
+            raise ValueError("orbit_altitude_km and inclination_deg are required numbers") from e
+        if not (math.isfinite(altitude) and altitude > 0): raise ValueError("orbit_altitude_km must be > 0")
+        if not 0 <= inclination <= 180: raise ValueError("inclination_deg must be 0..180")
+        line1, line2 = data.get("tle_line1", ""), data.get("tle_line2", "")
+        if line1 or line2:
+            _check_tle(line1, "1"); _check_tle(line2, "2")
+            if line1[2:7] != line2[2:7]: raise ValueError("TLE lines are for different satellites")
+        record = {"apid": apid, "sequence_count": sequence_count, "orbit_altitude_km": altitude,
+                  "inclination_deg": inclination, "tle_line1": line1, "tle_line2": line2,
+                  "received_at": time.time()}
+        with self.lock:
+            self.latest[apid] = record
+        return record
+
+    def telecommand(self, apid: int, data: dict) -> bytes:
+        with self.lock:
+            seq = self._tc_seq.get(apid, 0)
+            self._tc_seq[apid] = (seq + 1) & 0x3FFF
+        return self.encode(apid, seq, data, packet_type=1)
+
+    def snapshot(self) -> list:
+        with self.lock:
+            return [dict(self.latest[a]) for a in sorted(self.latest)]
+
+STALE_S, DROP_S, LEASE_S, DEMO_JOB_S = 60, 600, 120, 8
+MAX_PROVIDERS = int(os.environ.get("DO_MAX_PROVIDERS", "5000"))
 
 @dataclass
 class Provider:
@@ -135,8 +219,12 @@ class Provider:
     free_capacity: int; price_per_task: float; trust_score: float = 0.5
     lease_state: str = "ACTIVE"; simulated: bool = False; seen: float = 0.0
     token: str = ""; lease: dict = None; webhook_url: str = ""
+    node_type: str = "ground"  # "ground" | "orbital"
+    orbit: dict = field(default_factory=dict)
+    def __post_init__(self):
+        if self.capability in ORBITAL_CAPABILITIES: self.node_type = "orbital"
     def public(self):
-        return {k:v for k,v in asdict(self).items() if k not in ("token","lease","seen")}
+        return {k:v for k,v in asdict(self).items() if k not in ("token","lease","seen","webhook_url")}
 
 def _point(p):
     x,y = (float(v) for v in p)
@@ -173,6 +261,7 @@ class ExecutionIndex:
                 new = True
             else:
                 p.company_name, p.capability, p.location_xy = company, cap, where
+                p.node_type = "orbital" if cap in ORBITAL_CAPABILITIES else "ground"
                 p.free_capacity, p.price_per_task, p.webhook_url, new = capacity, price, webhook_url, False
             p.seen = self.clock()
             return p, new
@@ -185,6 +274,11 @@ class ExecutionIndex:
             ("ColdChain-Rovers","ColdChain(demo)","cold_transport",(34,20),4,3.2,.88),
             ("CodeAudit-Agent","AutoAudit(demo)","code_audit",(0,0),100,0.05,.99)):
             self.providers[pid] = Provider(pid,co,cap,xy,n,pr,tr,simulated=True,token=secrets.token_urlsafe(24))
+        for pid, co, cap, n, pr, tr, alt, inc in (
+            ("Exosat-LEO-01","Exosat(demo)","orbital_relay",6,1.2,.90,550.0,53.0),
+            ("OrbitalCompute-NodeA","OrbitalCompute(demo)","leo_edge_compute",4,2.0,.87,520.0,97.5)):
+            self.providers[pid] = Provider(pid,co,cap,(0,0),n,pr,tr,simulated=True,token=secrets.token_urlsafe(24),
+                                           orbit={"orbit_altitude_km":alt,"inclination_deg":inc})
             
     def search_and_lock(self, capability, origin_xy, max_price, simulated_only=False, job=None):
         origin, max_price = _point(origin_xy), _price(max_price)
