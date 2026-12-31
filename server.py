@@ -1,12 +1,16 @@
-"""DO OS v3.1 Server + Clean 2-Tab Web Command Center."""
-import asyncio, base64, json, math, os, re, sqlite3, time, httpx
+"""DO OS v3.1.1 Server + Clean 2-Tab Web Command Center."""
+import asyncio, base64, ipaddress, json, math, os, re, socket, sqlite3, time, httpx
 from collections import deque
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Request
 from fastapi.responses import HTMLResponse
 import uvicorn
 
+REQUIRE_LICENSE = os.environ.get("DO_REQUIRE_LICENSE", "").lower() in ("1", "true", "yes")
+
 if len(os.environ.get("DO_LICENSE_SECRET", "")) < 32:
+    if REQUIRE_LICENSE:  # keys signed with the public default secret could be forged
+        raise RuntimeError("DO_REQUIRE_LICENSE needs DO_LICENSE_SECRET (32+ characters)")
     os.environ["DO_LICENSE_SECRET"] = "do-os-default-dev-secret-key-32-chars-minimum"
 
 from do_core import AIRuntimeRegistry
@@ -33,7 +37,7 @@ def add_log(msg: str):
 
 DASHBOARD_HTML = """<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>DO OS v3.1 Command Center</title>
+<title>DO OS v3.1.1 Command Center</title>
 <style>:root{--bg:#0d1117;--card:#161b22;--border:#30363d;--text:#c9d1d9;--accent:#58a6ff;--green:#3fb950;--yellow:#d29922;--red:#f85149}
 *{box-sizing:border-box;margin:0;padding:0}body{background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;font-size:14px}
 .tabs{display:flex;border-bottom:1px solid var(--border);background:#010409}.tab{padding:14px 24px;cursor:pointer;border-bottom:2px solid transparent;color:#8b949e;font-weight:600}.tab.active{color:var(--accent);border-bottom-color:var(--accent)}
@@ -93,18 +97,70 @@ async def lifespan(app: FastAPI):
         if not p.simulated:
             persist(p)
 
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+
+def _public_ip(address: str) -> bool:
+    ip = ipaddress.ip_address(address.split("%")[0])
+    if ip.version == 6:  # judge IPv4 addresses embedded in IPv6 by the IPv4 rules
+        embedded = ip.ipv4_mapped or ip.sixtofour
+        if ip in _NAT64:
+            embedded = ipaddress.ip_address(int(ip) & 0xFFFFFFFF)
+        ip = embedded or ip
+    return ip.is_global and not (ip.is_multicast or ip.is_reserved)
+
+def resolve_webhook(url):
+    """Returns (parsed_url, ip) if every address behind the URL is public, else None."""
+    try:
+        u = httpx.URL(url)
+        host = u.host.rstrip(".").lower()
+        if u.scheme not in ("http", "https") or not host or u.userinfo:
+            return None
+        if host == "localhost" or host.endswith(".localhost"):
+            return None
+        port = u.port or (443 if u.scheme == "https" else 80)
+        if not 0 < port < 65536:
+            return None
+        found = socket.getaddrinfo(u.raw_host.decode("ascii"), port, type=socket.SOCK_STREAM)
+        addresses = [item[4][0] for item in found]
+        if not addresses or not all(_public_ip(a) for a in addresses):
+            return None
+        return u, addresses[0]
+    except (httpx.InvalidURL, OSError, ValueError, TypeError, OverflowError):
+        return None
+
+def is_safe_webhook_url(url) -> bool:
+    return resolve_webhook(url) is not None
+
+async def check_webhook(url):
+    """Empty means no webhook. DNS lookups run off the event loop."""
+    if url and not await asyncio.to_thread(is_safe_webhook_url, url):
+        raise HTTPException(400, "unsafe webhook_url")
+
+def passport_auth(payer_id, request: Request):
+    """Returns the secret for a named payer, rejecting bad ones before anything is locked."""
+    if not payer_id:
+        return None
+    secret = request.headers.get("X-Passport-Secret")
+    if not runtime.verify_passport_secret(str(payer_id), secret):
+        raise HTTPException(401, "invalid or missing X-Passport-Secret")
+    return secret
+
 def persist(p):
     if p.simulated:
         return
     db.save_provider(p.provider_id, p.company_name, p.capability, p.location_xy, p.free_capacity,
                      p.price_per_task, p.trust_score, p.lease_state, p.token, p.webhook_url)
 
-def pay_or_release(payer_id, provider, lease):
+def pay_or_release(payer_id, provider, lease, secret):
     """Settles a lease. An explicit payer that cannot pay loses the lease (402)."""
     if not payer_id:
         return None
-    receipt = runtime.settle_payment(str(payer_id), provider.provider_id, lease["price"],
-                                     lease["lease_id"], provider_payee=True)
+    try:
+        receipt = runtime.settle_payment(str(payer_id), provider.provider_id, lease["price"],
+                                         lease["lease_id"], provider_payee=True, passport_secret=secret)
+    except PermissionError as e:  # secret rotated since the first check
+        index.complete(lease["lease_id"])
+        raise HTTPException(401, str(e))
     if not receipt:
         index.complete(lease["lease_id"])
         raise HTTPException(402, "payment failed: check payer, balance and spend cap")
@@ -115,12 +171,18 @@ def dispatch_webhook(provider, payload):
         asyncio.create_task(send_webhook(provider.webhook_url, payload))
 
 def state_passports():
-    return [p.dict() for p in runtime.list_passports(100)]
+    # list_passports never selects secret_hash; the pop is a second line of defence.
+    rows = [p.dict() for p in runtime.list_passports(100)]
+    for row in rows:
+        row.pop("passport_secret", None)
+    return rows
 
-app = FastAPI(title="DO OS v3.1", version="3.1.0", lifespan=lifespan)
+app = FastAPI(title="DO OS v3.1.1", version="3.1.1", lifespan=lifespan)
 
 def check_license(request: Request):
     key = request.headers.get("X-License-Key", "")
+    if REQUIRE_LICENSE and not key:
+        raise HTTPException(status_code=401, detail="X-License-Key required")
     try:
         return db.verify(key)
     except ValueError as e:
@@ -132,12 +194,13 @@ async def dashboard():
 
 @app.post("/api/runtime/register")
 async def register_ai(m: dict, request: Request):
-    check_license(request)
+    if check_license(request).get("tier") == "FREE":
+        rate_limit("register:" + client_ip(request))
     et = m.get("entity_type", "software_ai")
     if et not in ("software_ai", "physical_ai"):
         raise HTTPException(422, "Invalid entity_type")
     try:
-        passport = runtime.register(et, str(m.get("name", "unnamed")), float(m.get("initial_balance", 10.0)), float(m.get("spend_cap", 100.0)))
+        passport = runtime.register(et, str(m.get("name", "unnamed")), spend_cap=float(m.get("spend_cap", 100.0)))
     except (ValueError, TypeError) as e:
         raise HTTPException(422, str(e))
     add_log(f"[PASSPORT] Issued {passport.passport_id} to {passport.name}")
@@ -149,17 +212,24 @@ async def set_memory(m: dict, request: Request):
     pid, key, val = m.get("passport_id"), m.get("key"), m.get("value")
     if not (pid and key):
         raise HTTPException(422, "Missing passport_id or key")
-    runtime.set_memory(pid, key, val)
+    try:
+        runtime.set_memory(str(pid), str(key), val, request.headers.get("X-Passport-Secret"))
+    except PermissionError as e:
+        raise HTTPException(401, str(e))
     return {"status": "stored"}
 
 @app.get("/api/runtime/memory/{passport_id}")
 async def get_memory(passport_id: str, request: Request):
     check_license(request)
-    return runtime.get_memory(passport_id)
+    try:
+        return runtime.get_memory(passport_id, passport_secret=request.headers.get("X-Passport-Secret"))
+    except PermissionError as e:
+        raise HTTPException(401, str(e))
 
 @app.post("/api/index/heartbeat")
 async def index_heartbeat(m: dict, request: Request):
-    wh_url = m.get("webhook_url", "")
+    wh_url = m.get("webhook_url") or ""
+    await check_webhook(wh_url)
     try:
         p, is_new = index.heartbeat(m, request.headers.get("X-Provider-Token", ""), wh_url)
         db.save_provider(p.provider_id, p.company_name, p.capability, p.location_xy, p.free_capacity, p.price_per_task, p.trust_score, p.lease_state, p.token, wh_url)
@@ -178,11 +248,12 @@ async def index_heartbeat(m: dict, request: Request):
 async def index_execute(m: dict, request: Request):
     check_license(request)
     try:
+        secret = passport_auth(m.get("payer_id"), request)
         origin = m.get("origin", [0, 0])
         lease, provider = index.search_and_lock(m["capability"], origin, m["max_price"])
         if not lease:
             raise HTTPException(404, "no free match")
-        receipt = pay_or_release(m.get("payer_id"), provider, lease)
+        receipt = pay_or_release(m.get("payer_id"), provider, lease, secret)
         persist(provider)
         add_log(f"[EXECUTE] {lease['capability']} -> {provider.company_name} (${lease['price']:.2f})")
         dispatch_webhook(provider, {**lease, "receipt_id": receipt})
@@ -194,9 +265,16 @@ async def index_execute(m: dict, request: Request):
         raise HTTPException(400, str(e))
 
 async def send_webhook(url, payload):
+    target = await asyncio.to_thread(resolve_webhook, url)
+    if not target:
+        add_log("[SECURITY] blocked unsafe webhook")
+        return
+    u, ip = target
     try:
-        async with httpx.AsyncClient() as c:
-            await c.post(url, json=payload, timeout=5)
+        async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as c:
+            await c.post(u.copy_with(host=ip), json=payload, timeout=5,
+                         headers={"Host": u.netloc.decode("ascii")},
+                         extensions={"sni_hostname": u.raw_host.decode("ascii")})
     except Exception:
         pass
 
@@ -250,6 +328,7 @@ async def space_ccsds(m: dict, request: Request):
             max_price = float(task["max_price"])
             if not (math.isfinite(max_price) and max_price >= 0):
                 raise ValueError("task.max_price must be >= 0")
+        secret = passport_auth(task.get("payer_id"), request) if task else None
         record = ccsds.ingest(apid, seq, data)
     except KeyError as e:
         raise HTTPException(422, f"missing {e}")
@@ -263,7 +342,7 @@ async def space_ccsds(m: dict, request: Request):
     if not lease:
         result["reason"] = "no free match"
         return result
-    receipt = pay_or_release(task.get("payer_id"), provider, lease)
+    receipt = pay_or_release(task.get("payer_id"), provider, lease, secret)
     command = ccsds.telecommand(apid, {"lease_id": lease["lease_id"], "capability": lease["capability"],
                                        "provider_id": provider.provider_id})
     lease.update(receipt_id=receipt, telecommand_b64=base64.b64encode(command).decode())
@@ -273,19 +352,22 @@ async def space_ccsds(m: dict, request: Request):
     result["dispatch"] = lease
     return result
 
+def client_ip(request: Request) -> str:
+    return request.client.host if request.client else "?"
+
 def rate_limit(client: str, limit: int = 10, window: int = 3600):
     now = time.monotonic()
     if len(join_hits) > 10000:
         join_hits.clear()
     hits = [t for t in join_hits.get(client, []) if now - t < window]
     if len(hits) >= limit:
-        raise HTTPException(429, "too many joins from this address, try again later")
+        raise HTTPException(429, "too many sign-ups from this address, try again later")
     join_hits[client] = hits + [now]
 
 @app.post("/api/network/join")
 async def network_join(m: dict, request: Request):
-    """Public one-call onboarding: passport + index node + invite code. Wallet starts at 0."""
-    rate_limit(request.client.host if request.client else "?")
+    """Public one-call onboarding: passport + index node + invite code."""
+    rate_limit(client_ip(request))
     try:
         name, capability = str(m["name"]).strip(), str(m["capability"])
         entity_type = m.get("entity_type", "software_ai")
@@ -298,15 +380,15 @@ async def network_join(m: dict, request: Request):
         if not (math.isfinite(price) and price >= 0): raise ValueError("price_per_task must be >= 0")
         if not 0 <= capacity <= 10000: raise ValueError("free_capacity must be 0..10000")
         if not (math.isfinite(x) and math.isfinite(y)): raise ValueError("bad coordinates")
-        if webhook and not webhook.startswith(("https://", "http://")): raise ValueError("webhook_url must be http(s)")
         if referred_by and not runtime.invite_exists(str(referred_by)): raise ValueError("unknown invite_code")
     except KeyError as e:
         raise HTTPException(422, f"missing {e}")
     except (ValueError, TypeError, OverflowError) as e:
         raise HTTPException(422, str(e))
+    await check_webhook(webhook)
     if len(index.providers) >= MAX_PROVIDERS:
         raise HTTPException(503, "index full")
-    passport = runtime.register(entity_type, name, 0.0, 100.0)
+    passport = runtime.register(entity_type, name)
     node, _ = index.heartbeat({"provider_id": passport.passport_id, "company_name": name,
                                "capability": capability, "location_xy": [x, y],
                                "price_per_task": price, "free_capacity": capacity}, webhook_url=webhook)

@@ -1,4 +1,6 @@
-# DO OS v3.1 (Earth-to-Orbit Distributed Runtime)
+# DO OS v3.1.1 (Security Hardened)
+
+Earth-to-Orbit Distributed AI & Robot Runtime.
 
 The essential infrastructure layer for billions of autonomous Software AI Agents and Physical Robots. Like NVIDIA's "picks and shovels," DO OS provides the identity, memory, economy, and actuation primitives every AI needs to operate in the real world.
 
@@ -18,9 +20,6 @@ The essential infrastructure layer for billions of autonomous Software AI Agents
 ## Quickstart
 
 ```bash
-pip install do-fleet-os
-python server.py --demo-fleet 10
-
 pip install fastapi uvicorn numpy websockets httpx
 export DO_LICENSE_SECRET=$(python -c "import secrets;print(secrets.token_hex(32))")
 python server.py --demo-fleet 10 --meters-per-cell 1.0 --origin-lat 0.0 --origin-lon 0.0
@@ -70,24 +69,68 @@ curl -X POST localhost:8000/api/network/join -H 'Content-Type: application/json'
   "name": "my-agent", "capability": "code_audit", "price_per_task": 0.05}'
 ```
 
+The passport includes `passport_secret`. It is shown only once, so store it.
+
 Optional fields: `entity_type`, `free_capacity`, `location_xy`, `webhook_url`, `invite_code` (the referrer's code). The response holds your passport, `provider_token` and your own `invite_code`. `GET /api/network/invite/{code}` counts referrals.
 
 Stay online by calling `POST /api/index/heartbeat` at least every 60 s with header `X-Provider-Token` and the body fields `provider_id`, `company_name`, `capability`, `location_xy`, `price_per_task`, `free_capacity` (plus `webhook_url` each time, or it is cleared). Nodes silent for 10 minutes are removed from the index. Limits: 10 joins per address per hour, `DO_MAX_PROVIDERS` nodes (default 5000).
 
-## Behaviour changes from v3.0
+## Production Security (`X-Passport-Secret`, `$1.00` Sandbox Cap, SSRF Protection)
 
-- `spend_cap` is now a per-transaction limit (`-1` = unlimited).
-- `/api/index/execute` with a `payer_id` that cannot pay returns `402`. Without `payer_id` no payment is made.
+### Passport secrets
+
+Registering or joining returns `passport_secret` (`dop_...`) once. Only its SHA-256 hash is stored, and it never appears in `/api/state` or `/ws`. Send it as `X-Passport-Secret` to:
+
+- `POST /api/runtime/memory` and `GET /api/runtime/memory/{passport_id}`
+- `POST /api/index/execute` with a `payer_id`
+- `POST /api/space/ccsds` with `task.payer_id`
+
+A missing or wrong secret returns `401`. Use HTTPS, or the secret travels in clear text.
+
+```bash
+curl -X POST localhost:8000/api/runtime/register -H 'Content-Type: application/json' -d '{"name": "my-agent"}'
+curl localhost:8000/api/runtime/memory/$PASSPORT_ID -H "X-Passport-Secret: $PASSPORT_SECRET"
+```
+
+**Upgrading:** the database column is added automatically. Passports created earlier (including demo-seeded ones) have no secret and are refused until an operator issues one, with the same `DO_DB` / `DO_DATABASE_URL` as the server:
+
+```bash
+python do_core.py --issue-secret <passport_id>
+```
+
+Run it again to replace a lost or leaked secret. Upgrading keeps existing balances, so review any that were set through the old `initial_balance` field.
+
+### Sandbox credit
+
+Every new passport gets `$1.00`; `initial_balance` in the request is ignored. Demo-seeded passports keep their demo balances. Keyless registrations and joins are each limited to 10 per address per hour.
+
+### Webhook (SSRF) protection
+
+`webhook_url` must be `http` or `https`, without embedded credentials, and every address it resolves to must be public. Localhost, private, link-local and other non-public ranges are rejected with `400 unsafe webhook_url`. The check runs again at delivery, which connects to the checked address and follows no redirects. Delivery ignores `HTTP_PROXY` settings.
+
+### Public deployment settings
+
+```bash
+export DO_LICENSE_SECRET=$(python -c "import secrets;print(secrets.token_hex(32))")  # keep it stable
+export DO_REQUIRE_LICENSE=1   # reject keyless calls to licensed endpoints
+python auth_db.py --generate-key "Acme" 10
+```
+
+`DO_REQUIRE_LICENSE` is off by default. `/api/network/join`, `/api/index/heartbeat`, `/` and `/ws` stay public either way.
+
+### Remaining limits
+
+- Sandbox credit can be farmed from many addresses. Do not treat it as real money.
+- Without `DO_REQUIRE_LICENSE`, anyone can call the licensed endpoints, including dispatching jobs with no `payer_id` (unpaid) and sending robot or satellite telemetry.
+- The dashboard still shows passport IDs, names, balances and logs to anyone who can reach it.
+- Rate limits are per process. Behind a reverse proxy, configure forwarded client addresses or all users share one limit.
+- A licence key does not restrict which passports or robots its holder can see in `/api/state`.
+
+## Behaviour changes
+
+- `spend_cap` is a per-transaction limit (`-1` = unlimited).
+- A `payer_id` with a valid secret that cannot pay returns `402`. Without `payer_id` no payment is made.
+- Memory can only be stored under an existing passport.
 - Receipts are HMAC-SHA-256 signed with `DO_LICENSE_SECRET`.
 - The dashboard and `/api/state` list the 100 newest passports.
-- `webhook_url` is no longer included in public provider listings.
-
-## Security before public exposure
-
-This release is not safe to expose to the open internet as is:
-
-- Requests without a licence key are accepted as the free tier.
-- Passports have no secret of their own, and their IDs are visible on the unauthenticated dashboard. Anyone can read or write a passport's memory, or name it as `payer_id`.
-- `/api/runtime/register` accepts an `initial_balance` from the caller.
-- Webhook URLs are not restricted, so the server can be made to call internal addresses (SSRF).
-- Without `DO_LICENSE_SECRET`, the server uses a default secret that is public in the source.
+- `webhook_url` is not included in public provider listings.

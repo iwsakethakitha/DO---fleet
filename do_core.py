@@ -5,6 +5,11 @@ from dataclasses import dataclass, asdict, field
 from typing import Optional, Dict, Any, List
 
 log = logging.getLogger("do_os")
+SANDBOX_CREDIT = 1.0  # USD granted to every newly registered passport
+
+def _hash_secret(secret: str) -> str:
+    # A plain SHA-256 is enough here: secrets are 192 random bits, not passwords.
+    return hashlib.sha256(secret.encode("utf-8", "surrogatepass")).hexdigest()
 
 class DistributedStateBackend:
     """SQLite by default; PostgreSQL via DO_DATABASE_URL; optional Redis via DO_REDIS_URL.
@@ -102,10 +107,13 @@ class AIPassport:
     created_at: float
     wallet: MicroWallet = field(default_factory=MicroWallet)
     status: str = "active"
+    passport_secret: Optional[str] = field(default=None, repr=False)  # set only by register()
 
     def dict(self):
         d = asdict(self)
         d["wallet"] = asdict(self.wallet)
+        if d["passport_secret"] is None:
+            del d["passport_secret"]
         return d
 
 class AIRuntimeRegistry:
@@ -116,7 +124,7 @@ class AIRuntimeRegistry:
         """CREATE TABLE IF NOT EXISTS ai_passports(
             passport_id TEXT PRIMARY KEY, entity_type TEXT NOT NULL, name TEXT NOT NULL,
             created_at DOUBLE PRECISION NOT NULL, balance DOUBLE PRECISION DEFAULT 0.0,
-            spend_cap DOUBLE PRECISION DEFAULT 100.0, status TEXT DEFAULT 'active')""",
+            spend_cap DOUBLE PRECISION DEFAULT 100.0, status TEXT DEFAULT 'active', secret_hash TEXT)""",
         """CREATE TABLE IF NOT EXISTS ai_memory(
             passport_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
             updated_at DOUBLE PRECISION NOT NULL, PRIMARY KEY(passport_id, key))""",
@@ -145,22 +153,48 @@ class AIRuntimeRegistry:
                 run("SELECT pg_advisory_xact_lock(310031)")
             for statement in self._SCHEMA:
                 run(statement)
+            # Upgrade databases created before v3.1.1.
+            if self.backend.kind == "postgresql":
+                run("ALTER TABLE ai_passports ADD COLUMN IF NOT EXISTS secret_hash TEXT")
+            elif "secret_hash" not in [c[1] for c in run("PRAGMA table_info(ai_passports)").fetchall()]:
+                run("ALTER TABLE ai_passports ADD COLUMN secret_hash TEXT")
 
     @staticmethod
     def _passport(row) -> AIPassport:
         return AIPassport(row[0], row[1], row[2], row[3], MicroWallet(row[4], row[5]), row[6])
 
-    def register(self, entity_type: str, name: str, initial_balance: float = 0.0, spend_cap: float = 100.0) -> AIPassport:
+    def register(self, entity_type: str, name: str, initial_balance: float = SANDBOX_CREDIT, spend_cap: float = 100.0) -> AIPassport:
         if not (math.isfinite(initial_balance) and initial_balance >= 0):
             raise ValueError("initial_balance must be >= 0")
         if not (math.isfinite(spend_cap) and (spend_cap >= 0 or spend_cap == -1)):
             raise ValueError("spend_cap must be >= 0, or -1")
         pid = f"do-{entity_type[:3]}-{secrets.token_hex(8)}"
         now = time.time()
-        self.backend.execute(f"INSERT INTO ai_passports({self._COLS}) VALUES(?,?,?,?,?,?,?)",
-                             (pid, entity_type, name, now, initial_balance, spend_cap, "active"))
+        secret = "dop_" + secrets.token_urlsafe(24)
+        self.backend.execute(f"INSERT INTO ai_passports({self._COLS},secret_hash) VALUES(?,?,?,?,?,?,?,?)",
+                             (pid, entity_type, name, now, initial_balance, spend_cap, "active", _hash_secret(secret)))
         self.backend.publish("passport", {"passport_id": pid})
-        return AIPassport(pid, entity_type, name, now, MicroWallet(initial_balance, spend_cap))
+        return AIPassport(pid, entity_type, name, now, MicroWallet(initial_balance, spend_cap),
+                          passport_secret=secret)
+
+    def verify_passport_secret(self, passport_id: str, secret: Optional[str]) -> bool:
+        if not (isinstance(passport_id, str) and isinstance(secret, str) and secret):
+            return False
+        # Read from the database, never the cache, so a rotated secret stops working at once.
+        rows = self.backend.execute("SELECT secret_hash FROM ai_passports WHERE passport_id=?", (passport_id,))
+        return bool(rows and rows[0][0]) and hmac.compare_digest(rows[0][0], _hash_secret(secret))
+
+    def require_passport_secret(self, passport_id: str, secret: Optional[str]):
+        if not self.verify_passport_secret(passport_id, secret):
+            raise PermissionError("invalid or missing X-Passport-Secret")
+
+    def rotate_passport_secret(self, passport_id: str) -> Optional[str]:
+        """Operator tool: issues a new secret, e.g. for passports created before v3.1.1."""
+        secret = "dop_" + secrets.token_urlsafe(24)
+        with self.backend.transaction() as run:
+            changed = run("UPDATE ai_passports SET secret_hash=? WHERE passport_id=?",
+                          (_hash_secret(secret), passport_id)).rowcount
+        return secret if changed == 1 else None
 
     def get_passport(self, passport_id: str) -> Optional[AIPassport]:
         row = self.backend.cache_get(f"passport:{passport_id}")
@@ -177,13 +211,16 @@ class AIRuntimeRegistry:
             f"SELECT {self._COLS} FROM ai_passports ORDER BY created_at DESC LIMIT ?", (limit,))
         return [self._passport(r) for r in rows]
 
-    def set_memory(self, passport_id: str, key: str, value: Any):
+    def set_memory(self, passport_id: str, key: str, value: Any, passport_secret: Optional[str] = None):
+        self.require_passport_secret(passport_id, passport_secret)
         self.backend.execute(
             "INSERT INTO ai_memory(passport_id,key,value,updated_at) VALUES(?,?,?,?) "
             "ON CONFLICT(passport_id,key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
             (passport_id, key, json.dumps(value), time.time()))
 
-    def get_memory(self, passport_id: str, key: Optional[str] = None) -> Dict[str, Any]:
+    def get_memory(self, passport_id: str, key: Optional[str] = None,
+                   passport_secret: Optional[str] = None) -> Dict[str, Any]:
+        self.require_passport_secret(passport_id, passport_secret)
         if key:
             rows = self.backend.execute("SELECT value FROM ai_memory WHERE passport_id=? AND key=?", (passport_id, key))
             return {key: json.loads(rows[0][0])} if rows else {}
@@ -203,8 +240,9 @@ class AIRuntimeRegistry:
         return self.backend.execute("SELECT COUNT(*) FROM invites WHERE referred_by=?", (code,))[0][0]
 
     def settle_payment(self, payer_id: str, payee_id: str, amount: float, lease_id: str,
-                       provider_payee: bool = False) -> Optional[str]:
+                       provider_payee: bool = False, passport_secret: Optional[str] = None) -> Optional[str]:
         """Atomic transfer. With provider_payee, a payee without a passport accrues earnings."""
+        self.require_passport_secret(payer_id, passport_secret)
         if not (math.isfinite(amount) and amount >= 0):
             return None
         now = time.time()
@@ -234,3 +272,13 @@ class AIRuntimeRegistry:
         self.backend.cache_delete(f"passport:{payer_id}", f"passport:{payee_id}")
         self.backend.publish("receipt", {"receipt_id": rid, "lease_id": lease_id})
         return rid
+
+if __name__ == "__main__":
+    import argparse
+    ap = argparse.ArgumentParser(description="Operator tools (needs direct database access)")
+    ap.add_argument("--issue-secret", metavar="PASSPORT_ID", required=True)
+    args = ap.parse_args()
+    new_secret = AIRuntimeRegistry().rotate_passport_secret(args.issue_secret)
+    if not new_secret:
+        raise SystemExit("passport not found")
+    print(new_secret)
