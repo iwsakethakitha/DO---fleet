@@ -20,6 +20,8 @@ The essential infrastructure layer for billions of autonomous Software AI Agents
 ## Quickstart
 
 ```bash
+  pip install do-fleet-os
+  python server.py --demo-fleet 10
 pip install fastapi uvicorn numpy websockets httpx
 export DO_LICENSE_SECRET=$(python -c "import secrets;print(secrets.token_hex(32))")
 python server.py --demo-fleet 10 --meters-per-cell 1.0 --origin-lat 0.0 --origin-lon 0.0
