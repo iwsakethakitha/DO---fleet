@@ -4,10 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "do-fleet-os"
-version = "3.0.0"
-
-
-description = "Global Execution Index & Multi-Brand Robot Fleet Coordination Protocol"
+version = "3.1.0"
+description = "Universal AI & Robot Runtime: Identity, Memory, Economy & Fleet Control"
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = ["fastapi>=0.100", "uvicorn>=0.23", "websockets>=11", "numpy>=1.24", "httpx>=0.24"]
@@ -17,3 +15,4 @@ do-fleet = "server:main"
 
 [tool.setuptools]
 py-modules = ["do_core", "adapters", "pathfinder", "auth_db", "server"]
+
